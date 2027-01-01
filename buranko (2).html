@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ブランコ</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#b9c0b4;font-family:"MS Mincho","Hiragino Mincho ProN",serif;user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;image-rendering:pixelated}
+#noise{opacity:.09;pointer-events:none}
+#vig{position:fixed;inset:0;pointer-events:none;background:radial-gradient(ellipse,transparent 45%,#000 115%)}
+#msg,#hint{position:fixed;left:0;right:0;text-align:center;pointer-events:none;text-shadow:2px 2px #000;padding:0 16px}
+#msg{bottom:18%;font-size:20px;letter-spacing:.15em;transition:opacity 1.5s;opacity:0}
+#hint{bottom:6%;font-size:14px}
+.screen{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;background:rgba(0,0,0,.82);line-height:2.1;padding:16px}
+h1{font-weight:400;font-size:64px;letter-spacing:.5em;margin:0 0 0 .5em;color:#8d2b25}
+button{font:inherit;font-size:18px;color:#b9c0b4;background:none;border:1px solid #555d52;padding:8px 26px;margin:10px;cursor:pointer}
+button:hover,button:focus{border-color:#8d2b25;color:#fff}
+[hidden]{display:none!important}
+#choice{position:fixed;left:0;right:0;top:12%;text-align:center}
+#end{background:#000}
+</style>
+</head>
+<body>
+<div id="vig"></div><div id="msg"></div><div id="hint"></div>
+<div id="choice" hidden><p>降りますか。それとも、乗り続けますか。</p><button id="bOff">降りる [1]</button><button id="bStay">乗り続ける [2]</button></div>
+<div class="screen" id="title"><h1>ブランコ</h1>
+<p>WASD：歩く　マウス：見回す　E：座る・降りる<br>Space：こぐ（ブランコが一番下を通る瞬間に）　Esc：マウス解除<br>ヘッドホン推奨</p>
+<button id="start">公園に入る</button></div>
+<div class="screen" id="end" hidden><p id="endText"></p><button id="again">もう一度</button></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+if(!window.THREE){$('title').textContent='Three.jsを読み込めませんでした。ネット接続を確認して再読み込みしてください。';throw 0}
+const R=Math.random, rnd=(a,b)=>a+R()*(b-a), V=(x,y,z)=>new THREE.Vector3(x,y,z);
+const renderer=new THREE.WebGLRenderer({antialias:false});
+document.body.prepend(renderer.domElement);
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x070a10);
+scene.fog=new THREE.Fog(0x070a10,5,27);
+const camera=new THREE.PerspectiveCamera(72,1,.08,60);
+function resize(){renderer.setSize(Math.ceil(innerWidth/3),Math.ceil(innerHeight/3),false);camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix()}
+addEventListener('resize',resize);resize();
+
+/* ---------- 低解像度テクスチャと粗い頂点 ---------- */
+function tex(base,vary,rep){
+  const c=document.createElement('canvas');c.width=c.height=32;const g=c.getContext('2d');
+  for(let y=0;y<32;y+=2)for(let x=0;x<32;x+=2){const k=rnd(-vary,vary);g.fillStyle=`rgb(${base.map(v=>v+k|0)})`;g.fillRect(x,y,2,2)}
+  const t=new THREE.CanvasTexture(c);t.magFilter=t.minFilter=THREE.NearestFilter;t.wrapS=t.wrapT=THREE.RepeatWrapping;t.repeat.set(rep,rep);return t;
+}
+function mat(rgb,vary=25,rep=1){
+  const m=new THREE.MeshPhongMaterial({map:tex(rgb,vary,rep),flatShading:true,shininess:0});
+  m.onBeforeCompile=s=>{s.vertexShader=s.vertexShader.replace('#include <project_vertex>','#include <project_vertex>\nvec2 g=vec2(150.,110.);gl_Position.xy=floor(gl_Position.xy/gl_Position.w*g+.5)/g*gl_Position.w;')};
+  return m;
+}
+const M={sand:mat([112,96,68],30,40),iron:mat([105,62,48],40),wood:mat([92,62,40],30),bark:mat([55,42,32],20),leaf:mat([28,52,36],18),paint:mat([120,48,42],30),dark:mat([9,9,11],4),pale:mat([165,160,145],15)};
+function mesh(geo,m,x,y,z,parent=scene){const o=new THREE.Mesh(geo,m);o.position.set(x,y,z);parent.add(o);return o}
+const box=(w,h,d,m,x,y,z,p)=>mesh(new THREE.BoxGeometry(w,h,d),m,x,y,z,p);
+const cyl=(a,b,h,n,m,x,y,z,p)=>mesh(new THREE.CylinderGeometry(a,b,h,n),m,x,y,z,p);
+function group(x,z,parent=scene){const g=new THREE.Group();g.position.set(x,0,z);parent.add(g);return g}
+const solids=[]; const solid=(x,z,r)=>{const s={x,z,r};solids.push(s);return s};
+
+/* ---------- 公園 ---------- */
+const ground=new THREE.PlaneGeometry(70,70,24,24);
+const gp=ground.attributes.position;for(let i=0;i<gp.count;i++)gp.setZ(i,rnd(-.07,.03));
+mesh(ground,M.sand,0,0,0).rotation.x=-Math.PI/2;
+scene.add(new THREE.HemisphereLight(0x52648c,0x17120c,.55));
+const moon=new THREE.DirectionalLight(0x6a7fb0,.3);moon.position.set(-5,9,4);scene.add(moon);
+
+const lamps=[[-7,-7],[7,-4],[6,8],[-3.8,2.5]].map(([x,z])=>{
+  cyl(.07,.1,3.6,5,M.iron,x,1.8,z);solid(x,z,.2);
+  const bulb=mesh(new THREE.BoxGeometry(.4,.3,.4),new THREE.MeshBasicMaterial({color:0xffdf9a}),x,3.7,z);
+  const light=new THREE.PointLight(0xffc477,1.15,13,1.5);light.position.set(x,3.5,z);scene.add(light);
+  return{bulb,light,on:true};
+});
+function setLamp(l,on,power=1.15){l.on=on;l.light.intensity=on?power:0;l.bulb.material.color.set(on?0xffdf9a:0x15130f)}
+
+/* ブランコ：支点のグループを回すので鎖と座面は常に一体で動く */
+const L=2.3, TOP=3;
+[-1.9,0,1.9].forEach(x=>{[-1,1].forEach(s=>{const leg=cyl(.06,.06,3.3,5,M.iron,x,1.5,s*.65);leg.rotation.x=-s*.42;solid(x,s*1.1,.15)})});
+cyl(.08,.08,4.1,6,M.iron,0,TOP,0).rotation.z=Math.PI/2;
+function makeSwing(x){
+  const pivot=new THREE.Group();pivot.position.set(x,TOP,0);scene.add(pivot);
+  [-.28,.28].forEach(cx=>{for(let i=0;i<19;i++)box(i%2?.065:.018,.135,i%2?.018:.065,M.iron,cx,-.06-i*.12,0,pivot)});
+  box(.68,.07,.3,M.wood,0,-L,0,pivot);
+  return{pivot,x,a:0,w:0,used:0,prev:0,target:0};
+}
+const mine=makeSwing(-.9), other=makeSwing(.9);
+
+const trees=[];
+for(let i=0;i<110;i++){
+  const a=i*2.4, r=i<14?rnd(11,16):rnd(18,27), x=Math.sin(a)*r, z=Math.cos(a)*r;
+  const t=group(x,z), h=rnd(1.5,2.5);
+  cyl(.14,.24,h,5,M.bark,0,h/2,0,t);
+  mesh(new THREE.ConeGeometry(rnd(1,1.8),rnd(2.5,4),5),M.leaf,0,h+1.2,0,t).rotation.y=R()*6;
+  if(r<17){solid(x,z,.35);trees.push(t)}
+}
+function bench(x,z,ry){
+  const b=group(x,z);b.rotation.y=ry;
+  box(1.8,.08,.5,M.wood,0,.5,0,b);box(1.8,.45,.07,M.wood,0,.88,-.26,b);
+  [-.8,.8].forEach(i=>box(.08,.5,.45,M.iron,i,.25,0,b));solid(x,z,.8);return b;
+}
+bench(3,-11,-.25);bench(-6,5,2.2);
+
+const slide=group(-8,-9);
+box(1,.1,2.8,M.paint,0,.9,.8,slide).rotation.x=.6;
+box(1,.1,.9,M.iron,0,1.7,-.8,slide);
+[-.45,.45].forEach(i=>[-1.2,-.4].forEach(j=>box(.08,1.7,.08,M.iron,i,.85,j,slide)));
+const dome=group(9,-10);
+for(let i=0;i<4;i++){const t=mesh(new THREE.TorusGeometry(1.5,.05,4,8,Math.PI),M.paint,0,0,0,dome);t.rotation.y=i*Math.PI/4}
+solid(-8,-9,1.4);solid(9,-10,1.6);
+const sign=group(1.8,6);box(.1,1,.1,M.bark,0,.5,0,sign);
+const signCanvas=document.createElement('canvas');signCanvas.width=64;signCanvas.height=32;
+const signTex=new THREE.CanvasTexture(signCanvas);signTex.magFilter=THREE.NearestFilter;
+function writeSign(a,b){const g=signCanvas.getContext('2d');g.fillStyle='#a8a48c';g.fillRect(0,0,64,32);g.fillStyle='#221';g.font='10px serif';g.textAlign='center';g.fillText(a,32,13);g.fillText(b,32,27);signTex.needsUpdate=true}
+mesh(new THREE.PlaneGeometry(1,.5),new THREE.MeshLambertMaterial({map:signTex}),0,1.15,.06,sign);
+solid(1.8,6,.3);
+
+/* 何か */
+function makeFigure(){
+  const f=new THREE.Group();scene.add(f);
+  box(.42,.62,.26,M.dark,0,.92,0,f);
+  mesh(new THREE.IcosahedronGeometry(.19,0),M.dark,.04,1.42,0,f).rotation.z=.35;
+  [-.12,.12].forEach(i=>{box(.13,.13,.46,M.dark,i,.61,.22,f);box(.12,.55,.12,M.dark,i,.3,.43,f);box(.09,.6,.09,M.dark,i*2.4,.85,.05,f)});
+  [-.06,.08].forEach(i=>box(.035,.025,.01,M.pale,i,1.43,.18,f));
+  f.visible=false;return f;
+}
+const figure=makeFigure();
+
+/* ---------- 立体音響（すべてWeb Audioで合成） ---------- */
+let ac,master,insects=[],noiseBuf;
+function panner(p){
+  const n=new PannerNode(ac,{panningModel:'HRTF',refDistance:2,rolloffFactor:.8,positionX:p.x,positionY:p.y,positionZ:p.z});n.connect(master);return n;
+}
+function gain(v,to){const g=ac.createGain();g.gain.value=v;g.connect(to);return g}
+function osc(type,f,to){const o=ac.createOscillator();o.type=type;o.frequency.value=f;o.connect(to);o.start();return o}
+function filt(type,f,q,to){const n=ac.createBiquadFilter();n.type=type;n.frequency.value=f;n.Q.value=q;n.connect(to);return n}
+function initAudio(){
+  ac=new (window.AudioContext||window.webkitAudioContext)();
+  master=gain(.8,ac.destination);
+  noiseBuf=ac.createBuffer(1,ac.sampleRate*2,ac.sampleRate);
+  const d=noiseBuf.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=R()*2-1;
+  const wind=ac.createBufferSource();wind.buffer=noiseBuf;wind.loop=true;
+  const wg=gain(.12,master);wind.connect(filt('lowpass',380,1,wg));wind.start();
+  const wl=ac.createGain();wl.gain.value=.07;wl.connect(wg.gain);osc('sine',.09,wl);
+  osc('sine',47,gain(.07,master));osc('sine',50.5,gain(.06,master));
+  [[-9,.5,-4],[8,.5,3],[-3,.5,11],[5,.5,-12]].forEach((p,i)=>{
+    const out=gain(.05,panner(V(...p))), am=gain(.5,out), lg=ac.createGain();lg.gain.value=.5;lg.connect(am.gain);
+    const lfo=osc('square',13+i*2.3,lg), o=osc('sine',4100+i*260,am);insects.push({o,lfo,out,f:4100+i*260});
+  });
+}
+function tone(pos,f0,f1,dur,vol,type='sine',delay=0){
+  const t=ac.currentTime+delay,g=gain(0,panner(pos)),o=ac.createOscillator();o.type=type;
+  o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(f1,t+dur);
+  g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(vol,t+Math.min(.08,dur/3));g.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(g);o.start(t);o.stop(t+dur+.05);
+}
+function hiss(pos,freq,dur,vol,delay=0){
+  const t=ac.currentTime+delay,g=gain(0,panner(pos)),s=ac.createBufferSource();s.buffer=noiseBuf;
+  g.gain.setValueAtTime(vol,t);g.gain.exponentialRampToValueAtTime(.001,t+dur);
+  s.connect(filt('bandpass',freq,9,g));s.start(t,R());s.stop(t+dur);
+}
+
+/* ---------- 状態と操作 ---------- */
+const S={};let keys={},yaw=0,pitch=0,drag=false;
+function reset(){
+  Object.assign(S,{run:false,sit:false,t:0,time:0,step:0,choice:0,choiceT:0,ended:false,seenT:0,gone:false,nextFar:9,behind:0,found:false});
+  if(ac)insects.forEach(n=>{n.o.frequency.cancelScheduledValues(0);n.o.frequency.value=n.f;n.lfo.frequency.cancelScheduledValues(0);n.lfo.frequency.value=13});
+  for(const s of [mine,other])Object.assign(s,{a:0,w:0,used:0,prev:0,target:0});
+  camera.position.set(0,1.55,9);yaw=0;pitch=0;keys={};
+  lamps.forEach(l=>setLamp(l,true));figure.visible=false;
+  slide.position.set(-8,0,-9);trees.forEach(t=>{t.visible=true;t.scale.y=1});
+  writeSign('なかよし公園','夜は帰ろう');
+  $('end').hidden=$('choice').hidden=true;
+}
+let msgTimer;
+function say(t){$('msg').textContent=t;$('msg').style.opacity=1;clearTimeout(msgTimer);msgTimer=setTimeout(()=>$('msg').style.opacity=0,4500)}
+function lock(){try{const p=renderer.domElement.requestPointerLock();if(p&&p.catch)p.catch(()=>{})}catch(e){}}
+function begin(){reset();S.run=true;$('title').hidden=true;if(!ac)initAudio();ac.resume();lock();say('夜の公園に着いた。奥にブランコがある。')}
+$('start').onclick=$('again').onclick=begin;
+renderer.domElement.onmousedown=()=>{drag=true;lock()};
+addEventListener('mouseup',()=>drag=false);
+addEventListener('mousemove',e=>{
+  if(!S.run||!(document.pointerLockElement||drag))return;
+  yaw-=e.movementX*.0025;pitch=Math.max(-1.3,Math.min(1.3,pitch-e.movementY*.0025));
+});
+addEventListener('blur',()=>keys={});
+addEventListener('keyup',e=>keys[e.code]=false);
+addEventListener('keydown',e=>{
+  if(e.code==='Escape'&&document.pointerLockElement)document.exitPointerLock();
+  if(!S.run)return;
+  if(e.code==='Space')e.preventDefault();
+  keys[e.code]=true;if(e.repeat)return;
+  if(S.choice===1&&(e.code==='Digit1'||e.code==='KeyE'))return choose(2);
+  if(S.choice===1&&e.code==='Digit2')return choose(3);
+  if(S.choice>1)return;
+  if(e.code==='KeyE'){
+    if(S.sit)standUp();
+    else if(Math.hypot(camera.position.x-mine.x,camera.position.z)<1.8){S.sit=true;yaw=0;pitch=0;say('Spaceでこぐ。一番下を通る瞬間に。');tone(V(mine.x,1,0),600,420,.4,.08,'sawtooth')}
+  }
+  if(e.code==='Space'&&S.sit)pump();
+});
+function standUp(){S.sit=false;camera.position.set(mine.x,1.55,1.4)}
+function pump(){
+  const s=mine;
+  if(Math.abs(s.w)<.2&&Math.abs(s.a)<.1){s.w+=.5;return}
+  const q=1-Math.abs(s.a)/.45, dir=Math.sign(s.w);
+  if(q>0&&s.used!==dir){s.w+=dir*.3*q;s.used=dir;hiss(V(s.x,1,0),900,.18,.15)}
+  else s.w*=.96;
+}
+$('bOff').onclick=()=>choose(2);$('bStay').onclick=()=>choose(3);
+function choose(c){
+  if(S.choice!==1)return;
+  S.choice=c;S.choiceT=0;$('choice').hidden=true;document.exitPointerLock();
+  if(c===2){standUp();camera.position.z=3.6;yaw=0;pitch=-.05;figure.visible=true;say('立ち上がった。……鎖の音が、止まらない。')}
+  else{figure.visible=true;say('まだ、帰らなくていい。');lock()}
+}
+function finish(){
+  S.ended=true;S.run=false;$('end').hidden=false;document.exitPointerLock();
+  $('endText').innerHTML=S.choice===2
+    ?'あなたは振り返らずに公園を出た。<br>あなたの座っていた場所で、誰かがまだこいでいる。<br><br>エンディング１「帰り道」'
+    :'隣の子は、うれしそうに揺れている。<br>朝になっても、公園にはブランコが二つ揺れていた。<br><br>エンディング２「ずっと、いっしょ」';
+}
+
+/* ---------- 物理 ---------- */
+const amp=s=>Math.acos(Math.max(-1,Math.min(1,Math.cos(s.a)-s.w*s.w*L/19.6)));
+function swing(s,dt,damp){
+  for(let i=0;i<4;i++){
+    const h=dt/4;
+    let acc=-9.8/L*Math.sin(s.a)-damp*s.w;
+    if(s.target&&amp(s)<s.target){if(Math.abs(s.w)<.05&&Math.abs(s.a)<.05)s.w=.15;acc+=Math.sign(s.w)*.28}
+    s.w+=acc*h;if(amp(s)>1.25)s.w*=.99;s.a+=s.w*h;
+  }
+  s.pivot.rotation.x=s.a;
+  const k=amp(s), seat=V(s.x,TOP-L*Math.cos(s.a),-L*Math.sin(s.a)), d=Math.sign(s.w);
+  if(k>.08&&d&&d!==s.prev){const f=rnd(520,860);tone(V(s.x,TOP,0),f,f*rnd(.7,.85),rnd(.25,.5),Math.min(.09,k*.1),'sawtooth');hiss(seat,rnd(1800,3200),.35,k*.25,.1);s.prev=d;s.used=0}
+}
+
+/* ---------- 異変 ---------- */
+const fwd=V(0,0,-1), tmp=V(0,0,0);
+function looking(p,c=.93){camera.getWorldDirection(fwd);return tmp.copy(p).sub(camera.position).normalize().dot(fwd)>c}
+function sitFigure(x,y,z,ry){figure.position.set(x,y,z);figure.rotation.set(0,ry,0);figure.visible=true}
+const events=[
+ [11,()=>{setLamp(lamps[0],false);hiss(V(-7,3,-7),3000,.3,.4);say('……奥の街灯が消えた。')}],
+ [19,()=>{other.target=.4;say('隣のブランコは、誰も乗っていないはず。')}],
+ [25,()=>{sitFigure(3,0,-11,-.25)}],
+ [30,()=>{setLamp(lamps[1],false);mine.target=.65;say('こいでいないのに、揺れが大きくなる。')}],
+ [36,()=>{S.behind=1;writeSign('なかよし公園','帰らないで')}],
+ [43,()=>{setLamp(lamps[2],false);slide.position.set(-6,0,-6);trees.forEach((t,i)=>{if(i%3===0)t.visible=false;else t.scale.y=1.6});say('公園は、こんな形だっただろうか。')}],
+ [49,()=>{insects.forEach((n,i)=>{n.o.frequency.setTargetAtTime(n.f*.23,ac.currentTime,6);n.lfo.frequency.setTargetAtTime(1.5+i*.2,ac.currentTime,6)});other.target=.8;
+   [523,494,392,415].forEach((f,i)=>tone(V(3,1,-11),f,f*.97,1.6,.09,'triangle',i*1.3));say('虫の声が、人の笑い声に近づいていく。')}],
+ [58,()=>{S.choice=1;$('choice').hidden=false;document.exitPointerLock()}]
+];
+function horror(dt){
+  while(S.step<events.length&&S.t>=events[S.step][0])events[S.step++][1]();
+  S.nextFar-=dt;
+  if(S.nextFar<0){
+    S.nextFar=rnd(8,16);const a=R()*6.28,p=V(Math.sin(a)*14,1,Math.cos(a)*14);
+    if(R()<.5)tone(p,rnd(220,420),rnd(90,160),rnd(1.5,3),.16);else for(let i=0;i<3;i++)hiss(p,220,.15,1.2,i*.45);
+  }
+  /* 背後の足音。振り返っても何もいない */
+  if(S.behind>0&&(S.behind-=dt)<=0){
+    camera.getWorldDirection(fwd);
+    for(let i=0;i<4;i++){const p=camera.position.clone().addScaledVector(fwd,-3+i*.5);p.y=.2;hiss(p,500,.12,.9,i*.55)}
+    S.behind=S.t>36?rnd(6,10):0;
+  }
+  /* ベンチの何かは、見てから目をそらすと消える */
+  if(figure.visible&&!S.gone&&S.choice<2){
+    const look=looking(figure.position.clone().setY(1));
+    if(look)S.seenT+=dt;else if(S.seenT>.8){figure.visible=false;S.gone=true;say('……今、ベンチに誰かいた？')}
+  }
+  if(S.gone&&S.t>44&&!figure.visible&&!looking(V(3,1,-6),.4))sitFigure(3,0,-6,-.4);
+  if(S.t>46)setLamp(lamps[3],true,R()<.05?.2:1.15);
+}
+
+/* ---------- ノイズ ---------- */
+const nc=document.createElement('canvas');nc.id='noise';nc.width=160;nc.height=90;$('vig').before(nc);
+const ng=nc.getContext('2d'),img=ng.createImageData(160,90);
+function noise(){for(let i=0;i<img.data.length;i+=4){img.data[i]=img.data[i+1]=img.data[i+2]=R()*255;img.data[i+3]=255}ng.putImageData(img,0,0)}
+
+/* ---------- メインループ ---------- */
+const qa=new THREE.Quaternion(),qb=new THREE.Quaternion(),X=V(1,0,0),E=new THREE.Euler(0,0,0,'YXZ');
+let last=performance.now(),frame=0;
+function walk(dt){
+  const f=(keys.KeyW?1:0)-(keys.KeyS?1:0), r=(keys.KeyD?1:0)-(keys.KeyA?1:0), n=Math.hypot(f,r);
+  const p=camera.position;p.y=1.55;if(!n)return;
+  const v=2.8*dt/n, s=Math.sin(yaw), c=Math.cos(yaw), before=S.time*7|0;
+  p.x+=(-s*f+c*r)*v;p.z+=(-c*f-s*r)*v;
+  for(const o of solids){const dx=p.x-o.x,dz=p.z-o.z,d=Math.hypot(dx,dz),m=o.r+.25;if(d<m&&d>0){p.x=o.x+dx/d*m;p.z=o.z+dz/d*m}}
+  const d=Math.hypot(p.x,p.z);if(d>17){p.x*=17/d;p.z*=17/d}
+  if((S.time+dt)*2.2%1<dt*2.2)hiss(V(p.x,0,p.z),700,.1,.25);
+}
+function loop(now){
+  requestAnimationFrame(loop);
+  const dt=Math.min(.05,(now-last)/1000);last=now;S.time+=dt;
+  if(S.run){
+    const stay=S.choice===3, off=S.choice===2;
+    if(stay)mine.target=other.target=1.15;
+    if(off){mine.target=.7;other.target=.7}
+    swing(mine,dt,S.choice>1?0:.07);swing(other,dt,.03);
+    if(S.sit){S.t+=dt}else if(!off)walk(dt);
+    if(!S.found&&camera.position.z<4){S.found=true;say('ブランコだ。左の座面の近くでEを押せば座れる。')}
+    if(S.choice<2)horror(dt);
+    else{
+      S.choiceT+=dt;
+      if(off){const s=mine;sitFigure(s.x,TOP-L*Math.cos(s.a)-.6,-L*Math.sin(s.a),0)}
+      else{const s=other;sitFigure(s.x,TOP-L*Math.cos(s.a)-.6,-L*Math.sin(s.a),0);
+        if(S.choiceT>6)lamps.forEach(l=>setLamp(l,false));
+        scene.fog.far=Math.max(6,27-S.choiceT*1.4)}
+      if(S.choiceT>(off?9:16))finish();
+    }
+  }
+  if(!S.run||S.choice!==3)scene.fog.far=27;
+  E.set(pitch,yaw,0);qb.setFromEuler(E);
+  if(S.sit){
+    const d=L-.78;
+    camera.position.set(mine.x,TOP-d*Math.cos(mine.a),-d*Math.sin(mine.a));
+    qa.setFromAxisAngle(X,mine.a*.65);camera.quaternion.copy(qa).multiply(qb);
+  }else camera.quaternion.copy(qb);
+  const shake=.001+(S.t>30?.003:0)+(S.choice===3?.006:0);
+  camera.rotation.z+=rnd(-shake,shake);camera.position.x+=rnd(-shake,shake);
+  if(ac){
+    const l=ac.listener,p=camera.position;camera.getWorldDirection(fwd);
+    if(l.positionX){l.positionX.value=p.x;l.positionY.value=p.y;l.positionZ.value=p.z;l.forwardX.value=fwd.x;l.forwardY.value=fwd.y;l.forwardZ.value=fwd.z;l.upY.value=1}
+    else{l.setPosition(p.x,p.y,p.z);l.setOrientation(fwd.x,fwd.y,fwd.z,0,1,0)}
+  }
+  const near=Math.hypot(camera.position.x-mine.x,camera.position.z)<1.8;
+  $('hint').textContent=!S.run||S.choice>1?'':S.sit?'Space：こぐ　E：降りる':near?'E：座る':document.pointerLockElement?'':'画面をクリック（またはドラッグ）で視点操作';
+  if(frame++%3===0)noise();
+  renderer.render(scene,camera);
+}
+reset();requestAnimationFrame(loop);
+</script>
+</body>
+</html>
